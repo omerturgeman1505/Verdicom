@@ -139,8 +139,8 @@ def evaluate(query, vt, cyber_news, posts):
         if len(labels & {"rashut", "misim", "tax", "gov", "government", "bituach", "leumi", "police", "mishrad"}) >= 2:
             score = max(score, 65)
             reason = "סימני התחזות לגוף ממשלתי: שם הדומיין כולל מונחים רשמיים אך אינו דומיין ממשלתי."
-    tone = "danger" if score >= 70 else "warning" if score >= 35 else "safe"
-    label = "High risk" if score >= 70 else "Needs review" if score >= 35 else "Low signal"
+    tone = "danger" if score >= 70 else "warning" if score > 0 else "safe"
+    label = "High risk" if score >= 70 else "Needs review" if score > 0 else "Low signal"
     return vt, context, {"score": score, "tone": tone, "label": label, "reason": reason}
 
 
