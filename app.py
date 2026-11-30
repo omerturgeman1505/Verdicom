@@ -979,9 +979,7 @@ def _indicator_terms(query: str) -> list:
         host = query
     terms = [query]
     if host:
-        terms.extend([host, host.split(":")[0]])
-        labels = [part for part in host.split(".") if len(part) >= 4 and part not in {"www", "com", "net", "org", "co", "io"}]
-        terms.extend(labels)
+        terms.append(host)
     return list(dict.fromkeys(term for term in terms if len(term) >= 4))
 
 def get_relevant_context(query: str, cyber_news: list, telegram_posts: list) -> dict:
@@ -1004,8 +1002,8 @@ def get_relevant_context(query: str, cyber_news: list, telegram_posts: list) -> 
     return {
         "news": news_matches,
         "telegram": telegram_matches,
-        "news_signal": min(15, len(news_matches) * 8),
-        "telegram_signal": min(15, len(telegram_matches) * 10),
+        "news_signal": min(45, len(news_matches) * 40),
+        "telegram_signal": min(50, len(telegram_matches) * 45),
     }
 
 def get_domain_warning(query: str) -> dict:
@@ -1018,7 +1016,7 @@ def get_domain_warning(query: str) -> dict:
     government_words = {"rashut", "misim", "tax", "gov", "government", "bituach", "leumi", "police", "mishrad"}
     official = host.endswith(".gov.il") or host == "gov.il"
     if not official and len(government_words.intersection(labels)) >= 2:
-        return {"score": 65, "reason": "Possible government impersonation: authority-related words on a non-government domain."}
+        return {"score": 65, "reason": "סימני התחזות לגוף ממשלתי: שם הדומיין כולל מונחים רשמיים אך אינו דומיין ממשלתי."}
     return {}
 
 def calculate_overall_risk(vt_summary: dict, context: dict, domain_warning: dict = None) -> dict:
@@ -2814,7 +2812,7 @@ def lookup():
     context = get_relevant_context(query, news_data, telegram_posts)
     overall_risk = calculate_overall_risk(vt_summary, context, get_domain_warning(query))
     if vt_err and not overall_risk.get("reason") and not context["news"] and not context["telegram"]:
-        overall_risk.update(label="Inconclusive", tone="warning", reason="VirusTotal was unavailable; there is not enough evidence for a low-risk verdict.")
+        overall_risk.update(label="Inconclusive", tone="warning", reason="VirusTotal אינו זמין כרגע, ולכן אין מספיק מידע לקבוע שהכתובת בסיכון נמוך.")
 
     # Get recent history AFTER lookups (so current search is included)
     recent_history = get_recent_history(limit=10)
