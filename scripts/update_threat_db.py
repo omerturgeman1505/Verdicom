@@ -123,6 +123,8 @@ def update_channel(db, session, channel, max_pages, now):
         if not ids or min(ids) <= previous or before == min(ids):
             break
         before = min(ids)
+        if (page + 1) % 100 == 0:
+            print(f"{channel}: scanned {page + 1} pages, oldest post {before}", flush=True)
     if newest:
         db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", (key, str(newest)))
     print(f"{channel}: {page + 1} pages, {added} IOC references")
@@ -148,7 +150,7 @@ def update_global(db, session, now):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bootstrap", action="store_true", help="scan 150 pages of Israeli posts")
+    parser.add_argument("--bootstrap", action="store_true", help="scan historical Israeli posts")
     args = parser.parse_args()
     now = datetime.now(timezone.utc).isoformat()
     session = requests.Session()
@@ -159,7 +161,7 @@ def main():
             db.execute("DELETE FROM indicators WHERE scope='israel'")
             db.execute("DELETE FROM metadata WHERE key LIKE 'last_post_%'")
         update_global(db, session, now)
-        for channel, pages in (("CyberSecurityIL", 150 if args.bootstrap else 12),
+        for channel, pages in (("CyberSecurityIL", 500 if args.bootstrap else 12),
                                ("Israel_Cyber", 30 if args.bootstrap else 6)):
             update_channel(db, session, channel, pages, now)
         db.execute("INSERT OR REPLACE INTO metadata VALUES ('updated_at', ?)", (now,))
