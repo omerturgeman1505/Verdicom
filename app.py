@@ -1008,21 +1008,36 @@ def get_relevant_context(query: str, cyber_news: list, telegram_posts: list) -> 
         "telegram_signal": min(15, len(telegram_matches) * 10),
     }
 
-def calculate_overall_risk(vt_summary: dict, context: dict) -> dict:
+def get_domain_warning(query: str) -> dict:
+    """Flag obvious authority impersonation independently of feed availability."""
+    parsed = urlparse(query if "://" in query else f"//{query}")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if not host or guess_type(query) not in {"url", "domain"}:
+        return {}
+    labels = re.split(r"[.-]", host)
+    government_words = {"rashut", "misim", "tax", "gov", "government", "bituach", "leumi", "police", "mishrad"}
+    official = host.endswith(".gov.il") or host == "gov.il"
+    if not official and len(government_words.intersection(labels)) >= 2:
+        return {"score": 65, "reason": "Possible government impersonation: authority-related words on a non-government domain."}
+    return {}
+
+def calculate_overall_risk(vt_summary: dict, context: dict, domain_warning: dict = None) -> dict:
     """A transparent 0–100 risk score; VT stays the primary signal."""
     vt_summary = vt_summary or {}
     malicious = int(vt_summary.get("malicious") or 0)
     suspicious = int(vt_summary.get("suspicious") or 0)
     community = int(vt_summary.get("community_score") or 0)
     vt_signal = min(70, malicious * 9 + suspicious * 4 + max(0, -community) * 2)
-    score = min(100, vt_signal + context.get("news_signal", 0) + context.get("telegram_signal", 0))
+    domain_warning = domain_warning or {}
+    score = min(100, max(vt_signal + context.get("news_signal", 0) + context.get("telegram_signal", 0), domain_warning.get("score", 0)))
     if score >= 70:
         label, tone = "High risk", "danger"
     elif score >= 35:
         label, tone = "Needs review", "warning"
     else:
         label, tone = "Low signal", "safe"
-    return {"score": score, "label": label, "tone": tone, "vt_signal": vt_signal}
+    return {"score": score, "label": label, "tone": tone, "vt_signal": vt_signal,
+            "reason": domain_warning.get("reason")}
 
 def guess_type(q: str) -> str:
     q = (q or "").strip()
@@ -1417,7 +1432,8 @@ def home():
     recent_history = get_recent_history(limit=10)
     missing = []
     if not VT_API_KEY: missing.append("VT_API_KEY")
-    if not ABUSEIPDB_API_KEY: missing.append("ABUSEIPDB_API_KEY")
+    # AbuseIPDB is optional for the streamlined lookup and should not appear
+    # as a site-wide configuration warning.
     
     result = ("Missing API keys. Set them in your .env file: " + ", ".join(missing)) if missing else None
     return render_template("index.html", result=result, query="", vt=None, ipdb=None,
@@ -2796,7 +2812,9 @@ def lookup():
         ipdb_view["error"] = ipdb_err
 
     context = get_relevant_context(query, news_data, telegram_posts)
-    overall_risk = calculate_overall_risk(vt_summary, context)
+    overall_risk = calculate_overall_risk(vt_summary, context, get_domain_warning(query))
+    if vt_err and not overall_risk.get("reason") and not context["news"] and not context["telegram"]:
+        overall_risk.update(label="Inconclusive", tone="warning", reason="VirusTotal was unavailable; there is not enough evidence for a low-risk verdict.")
 
     # Get recent history AFTER lookups (so current search is included)
     recent_history = get_recent_history(limit=10)
