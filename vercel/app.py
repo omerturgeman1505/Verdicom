@@ -1,10 +1,15 @@
 """Small stateless Verdicom deployment for Vercel's free Python runtime."""
 import base64
+import gzip
 import os
 import re
+import shutil
+import sqlite3
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
@@ -16,6 +21,28 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", os.urandom(32).hex())
 VT_API_KEY = os.environ.get("VT_API_KEY", "")
 _cache = {}
+DB_PATH = Path(__file__).parent / "data" / "threats.sqlite3"
+DB_ARCHIVE = Path(__file__).parent / "data" / "threats.sqlite3.gz"
+_extracted_db = None
+
+
+def database_path():
+    global _extracted_db
+    if DB_PATH.exists():
+        return DB_PATH
+    if _extracted_db and _extracted_db.exists():
+        return _extracted_db
+    if not DB_ARCHIVE.exists():
+        return None
+    archive_stat = DB_ARCHIVE.stat()
+    target = Path(tempfile.gettempdir()) / f"verdicom-{archive_stat.st_size}-{archive_stat.st_mtime_ns}.sqlite3"
+    if not target.exists():
+        temporary = target.with_suffix(f".{os.getpid()}.tmp")
+        with gzip.open(DB_ARCHIVE, "rb") as source, temporary.open("wb") as output:
+            shutil.copyfileobj(source, output)
+        os.replace(temporary, target)
+    _extracted_db = target
+    return target
 
 
 def cached(key, ttl, fetch):
@@ -134,6 +161,26 @@ def rdap_lookup(query):
         return None
 
 
+def database_lookup(query):
+    kind, _, host = parse_indicator(query)
+    if not host or kind not in ("urls", "domains"):
+        return []
+    url = query.lower().rstrip("/") if kind == "urls" else ""
+    try:
+        path = database_path()
+        if not path:
+            return []
+        with sqlite3.connect(path) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("""SELECT kind, value, source, source_url, scope, last_seen
+                FROM indicators WHERE (kind='host' AND value=?) OR (kind='url' AND value=?)
+                ORDER BY CASE scope WHEN 'israel' THEN 0 ELSE 1 END LIMIT 5""",
+                (host, url)).fetchall()
+        return [dict(row) for row in rows]
+    except (sqlite3.Error, OSError, EOFError):
+        return []
+
+
 def news():
     def fetch():
         response = requests.get("https://thehackernews.com/", timeout=3)
@@ -242,7 +289,7 @@ def normalized_iocs(text):
     return text
 
 
-def evaluate(query, vt, cyber_news, erez_items, national_items, rdap=None):
+def evaluate(query, vt, cyber_news, erez_items, national_items, rdap=None, database_items=None):
     kind, _, host = parse_indicator(query)
     indicator = query.lower() if kind == "file" else host
     if not indicator:
@@ -275,7 +322,9 @@ def evaluate(query, vt, cyber_news, erez_items, national_items, rdap=None):
     news_matches = matches(cyber_news)
     erez_matches = matches(erez_items)
     national_matches = matches(national_items)
+    database_items = database_items or []
     context = {"news": news_matches, "erez": erez_matches, "national": national_matches,
+               "database": database_items,
                "checked": {"news": len(cyber_news), "erez": len(erez_items), "national": len(national_items)}}
     vt = vt or {"malicious": 0, "suspicious": 0, "community_score": 0}
     score = min(70, vt["malicious"] * 9 + vt["suspicious"] * 4 + max(0, -vt["community_score"]) * 2)
@@ -285,9 +334,9 @@ def evaluate(query, vt, cyber_news, erez_items, national_items, rdap=None):
         if len(labels & {"rashut", "misim", "tax", "gov", "government", "bituach", "leumi", "police", "mishrad"}) >= 2:
             score = max(score, 65)
             reason = "סימני התחזות לגוף ממשלתי: שם הדומיין כולל מונחים רשמיים אך אינו דומיין ממשלתי."
-    score = min(100, score + (rdap["points"] if rdap else 0) +
-                (25 if news_matches else 0) + (65 if erez_matches else 0) +
-                (75 if national_matches else 0))
+    live_points = (25 if news_matches else 0) + (65 if erez_matches else 0) + (75 if national_matches else 0)
+    database_points = max((70 if item["scope"] == "israel" else 35 for item in database_items), default=0)
+    score = min(100, score + (rdap["points"] if rdap else 0) + max(live_points, database_points))
     tone = "danger" if score >= 70 else "warning" if score > 0 else "safe"
     label = "High risk" if score >= 70 else "Needs review" if score > 0 else "Low signal"
     return vt, context, {"score": score, "tone": tone, "label": label, "reason": reason, "rdap": rdap}
@@ -306,6 +355,7 @@ def lookup():
     with ThreadPoolExecutor(max_workers=7) as pool:
         vt_job = pool.submit(vt_lookup, query)
         rdap_job = pool.submit(rdap_lookup, query)
+        database_items = database_lookup(query)
         news_job = pool.submit(news)
         erez_job = pool.submit(erez_feed)
         erez_telegram_job = pool.submit(telegram_channel, "CyberSecurityIL")
@@ -316,7 +366,7 @@ def lookup():
         erez_items.update({item["link"].rsplit("/", 1)[-1]: item for item in erez_job.result()})
         national_items = national_job.result() + national_publications_job.result()
         vt, context, risk = evaluate(query, vt, news_job.result(), list(erez_items.values()),
-                                     national_items, rdap_job.result())
+                                     national_items, rdap_job.result(), database_items)
     if error and risk["score"] == 0:
         risk.update(label="Inconclusive", tone="warning", reason="אין מספיק מידע לקבוע שהכתובת בסיכון נמוך.")
     vt["error"] = error

@@ -63,6 +63,7 @@ package-lock.json
 *.db
 *.sqlite
 *.sqlite3
+!vercel/data/threats.sqlite3.gz
 threat_intel_cache.db
 
 # Cursor IDE

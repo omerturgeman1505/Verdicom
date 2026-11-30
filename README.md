@@ -4,6 +4,12 @@ Live site: https://verdicom.vercel.app/
 
 The public mobile-first threat checker runs from the `vercel/` directory on Vercel's Hobby plan. It checks VirusTotal and recent cyber news, and warns users not to open links with a risk score above zero.
 
+## Phishing database
+
+The deployed app reads a compressed SQLite snapshot at `vercel/data/threats.sqlite3.gz`. It checks exact hosts and exact URLs before rendering a result; matches include a link to the reporting source. Israeli indicators are extracted from explicit phishing indicators in Erez Dasa's and the National Cyber Directorate's public posts. A broader, lower-weight fallback uses the [PhishDestroy DNS-active dataset](https://phishdestroy.io/dataset), released under CC0. A DNS-active entry is a historical/community signal, not proof that a site is still malicious.
+
+Refresh locally with `python scripts/update_threat_db.py`. Use `--bootstrap` for a wider initial scan. The GitHub Actions workflow refreshes the snapshot weekly and deploys it through the existing Vercel Git integration. The app does not write to SQLite at request time, because Vercel functions are stateless.
+
 ## Deploy the public site
 
 Import this GitHub repository into Vercel, select `vercel` as the root directory and Flask as the framework, and add `VT_API_KEY` as a sensitive environment variable for Production and Preview. Pushes to `main` deploy automatically. Keep the API key out of Git.
