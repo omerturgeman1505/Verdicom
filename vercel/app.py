@@ -5,6 +5,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
+from xml.etree import ElementTree
 
 import requests
 from bs4 import BeautifulSoup
@@ -92,53 +93,141 @@ def news():
         return []
 
 
-def telegram():
+def erez_feed():
     def fetch():
-        response = requests.get("https://t.me/s/CyberSecurityIL", timeout=3)
+        response = requests.get("https://cybersecurityil.co.il/rss.xml", timeout=4)
         response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
+        root = ElementTree.fromstring(response.content)
         items = []
-        for post in soup.select(".tgme_widget_message"):
-            body = post.select_one(".tgme_widget_message_text")
-            date = post.select_one(".tgme_widget_message_date")
-            if body:
-                items.append({
-                    "title": body.get_text(" ", strip=True)[:260],
-                    "link": date.get("href") if date else "https://t.me/s/CyberSecurityIL",
-                })
+        for post in root.findall("./channel/item")[:100]:
+            title = post.findtext("title")
+            link = post.findtext("link")
+            description = post.findtext("description")
+            if title and link:
+                body = BeautifulSoup(description or "", "html.parser")
+                items.append({"title": title.strip()[:240],
+                              "body": body.get_text(" ", strip=True)[:5000],
+                              "link": link.strip(), "source": "חדשות סייבר — ארז דסה"})
         return items
     try:
-        return cached("telegram", 900, fetch)
-    except requests.RequestException:
+        return cached("erez_feed", 900, fetch)
+    except (requests.RequestException, ElementTree.ParseError):
         return []
 
 
-def evaluate(query, vt, cyber_news, posts):
-    _, _, host = parse_indicator(query)
-    terms = [query.lower()]
-    if host:
-        terms.append(host)
+def telegram_channel(channel, pages=6):
+    def fetch():
+        items, seen, before = [], set(), None
+        for _ in range(pages):
+            url = f"https://t.me/s/{channel}" + (f"?before={before}" if before else "")
+            try:
+                response = requests.get(url, timeout=3)
+                response.raise_for_status()
+            except requests.RequestException:
+                break
+            soup = BeautifulSoup(response.text, "html.parser")
+            posts = soup.select(".tgme_widget_message[data-post]")
+            ids = []
+            for post in posts:
+                raw_id = post.get("data-post", "").split("/")[-1]
+                if not raw_id.isdigit():
+                    continue
+                ids.append(int(raw_id))
+                if raw_id in seen:
+                    continue
+                seen.add(raw_id)
+                body = post.select_one(".tgme_widget_message_text")
+                if body:
+                    text = body.get_text(" ", strip=True)
+                    items.append({"title": text[:180], "body": text[:5000],
+                                  "link": f"https://t.me/{channel}/{raw_id}",
+                                  "source": "מערך הסייבר הלאומי" if channel == "Israel_Cyber" else "חדשות סייבר — ארז דסה"})
+            if not ids or before == min(ids):
+                break
+            before = min(ids)
+        return items
+    try:
+        return cached(("telegram", channel), 900, fetch)
+    except (requests.RequestException, ValueError):
+        return []
+
+
+def national_publications():
+    def fetch():
+        url = "https://portal.cyber.gov.il/api/public/publications"
+        items = []
+        for page in (0, 1):
+            try:
+                response = requests.post(url, json={"page": page, "pageSize": 50}, timeout=4)
+                response.raise_for_status()
+                data = response.json()
+            except (requests.RequestException, ValueError):
+                break
+            for post in data.get("result", []):
+                alert_id = post.get("alertId", "")
+                if not re.fullmatch(r"[A-Za-z0-9-]{4,50}", alert_id):
+                    continue
+                items.append({"title": str(post.get("title") or "")[:240],
+                              "body": str(post.get("summary") or post.get("content") or "")[:7000],
+                              "link": f"https://portal.cyber.gov.il/publications/{alert_id}",
+                              "source": "מערך הסייבר הלאומי"})
+            if len(items) >= data.get("total", 0):
+                break
+        return items
+    return cached("national_publications", 900, fetch)
+
+
+def normalized_iocs(text):
+    """Restore common defanged indicators without changing ordinary prose."""
+    text = text.lower().replace("[.]", ".").replace("(.)", ".")
+    text = text.replace("[:]", ":").replace("hxxps://", "https://").replace("hxxp://", "http://")
+    return text
+
+
+def evaluate(query, vt, cyber_news, erez_items, national_items):
+    kind, _, host = parse_indicator(query)
+    indicator = query.lower() if kind == "file" else host
+    if not indicator:
+        indicator = query.lower()
 
     def matches(items):
         found = []
         for item in items:
-            text = (item["title"] + " " + item["link"]).lower()
-            matching = [term for term in terms if len(term) >= 4 and term in text]
-            if matching:
-                found.append({**item, "matched_terms": matching[:2]})
-        return found[:3]
+            raw = item["title"] + " " + item.get("body", "")
+            text = normalized_iocs(raw)
+            pattern = r"(?<![a-z0-9.\-])" + re.escape(indicator) + r"(?![a-z0-9.\-])"
+            hit = re.search(pattern, text) if len(indicator) >= 4 else None
+            if not hit:
+                continue
+            if kind == "file":
+                direct = True
+            else:
+                defanged = re.escape(indicator).replace(r"\.", r"(?:\.|\[\.\]|\(\.\))")
+                raw_hit = re.search(r"(?<![a-z0-9.\-])" + defanged + r"(?![a-z0-9.\-])", raw, re.IGNORECASE)
+                direct = bool(raw_hit and re.search(r"\[\.\]|\(\.\)", raw_hit.group()))
+                snippet = text[max(0, hit.start() - 100):hit.end() + 100]
+                marked = bool(re.search(r"אינדיקטור|מזהים|קישור זדוני|כתובת זדונית|malicious (?:url|domain)|ioc", snippet))
+                direct = direct or marked
+                if indicator.endswith((".gov.il", ".cyber.gov.il")):
+                    direct = False
+            if direct:
+                found.append({**item, "matched_terms": [indicator]})
+        return found[:5]
 
-    news_matches, telegram_matches = matches(cyber_news), matches(posts)
-    context = {"news": news_matches, "telegram": telegram_matches}
+    news_matches = matches(cyber_news)
+    erez_matches = matches(erez_items)
+    national_matches = matches(national_items)
+    context = {"news": news_matches, "erez": erez_matches, "national": national_matches,
+               "checked": {"news": len(cyber_news), "erez": len(erez_items), "national": len(national_items)}}
     vt = vt or {"malicious": 0, "suspicious": 0, "community_score": 0}
     score = min(70, vt["malicious"] * 9 + vt["suspicious"] * 4 + max(0, -vt["community_score"]) * 2)
-    score = min(100, score + min(45, len(news_matches) * 40) + min(50, len(telegram_matches) * 45))
     reason = None
     if host and not host.endswith(".gov.il"):
         labels = set(re.split(r"[.-]", host))
         if len(labels & {"rashut", "misim", "tax", "gov", "government", "bituach", "leumi", "police", "mishrad"}) >= 2:
             score = max(score, 65)
             reason = "סימני התחזות לגוף ממשלתי: שם הדומיין כולל מונחים רשמיים אך אינו דומיין ממשלתי."
+    score = min(100, score + (25 if news_matches else 0) + (65 if erez_matches else 0) + (75 if national_matches else 0))
     tone = "danger" if score >= 70 else "warning" if score > 0 else "safe"
     label = "High risk" if score >= 70 else "Needs review" if score > 0 else "Low signal"
     return vt, context, {"score": score, "tone": tone, "label": label, "reason": reason}
@@ -154,13 +243,19 @@ def lookup():
     query = (request.form.get("query") or "").strip()[:2048]
     if not query:
         return render_template("index.html", query="", result="נא להזין כתובת לבדיקה", vt=None, overall_risk=None, recent_history=[])
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         vt_job = pool.submit(vt_lookup, query)
         news_job = pool.submit(news)
-        telegram_job = pool.submit(telegram)
+        erez_job = pool.submit(erez_feed)
+        erez_telegram_job = pool.submit(telegram_channel, "CyberSecurityIL")
+        national_job = pool.submit(telegram_channel, "Israel_Cyber")
+        national_publications_job = pool.submit(national_publications)
         vt, error = vt_job.result()
-        vt, context, risk = evaluate(query, vt, news_job.result(), telegram_job.result())
-    if error and not risk["reason"] and not context["news"] and not context["telegram"]:
+        erez_items = {item["link"].rsplit("/", 1)[-1]: item for item in erez_telegram_job.result()}
+        erez_items.update({item["link"].rsplit("/", 1)[-1]: item for item in erez_job.result()})
+        national_items = national_job.result() + national_publications_job.result()
+        vt, context, risk = evaluate(query, vt, news_job.result(), list(erez_items.values()), national_items)
+    if error and not risk["reason"] and not (context["news"] or context["erez"] or context["national"]):
         risk.update(label="Inconclusive", tone="warning", reason="אין מספיק מידע לקבוע שהכתובת בסיכון נמוך.")
     vt["error"] = error
     return render_template("index.html", query=query, result=None, vt=vt, context=context,
