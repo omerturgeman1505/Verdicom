@@ -4,6 +4,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
@@ -74,6 +75,63 @@ def vt_lookup(query):
         return cached(("vt", query), 3600, fetch), None
     except requests.RequestException:
         return None, "לא ניתן לקבל תשובה מ־VirusTotal כרגע"
+
+
+def rdap_lookup(query):
+    kind, _, host = parse_indicator(query)
+    if kind not in ("urls", "domains") or not host or "." not in host:
+        return None
+
+    def fetch():
+        bootstrap = cached("rdap_bootstrap", 86400, lambda: requests.get(
+            "https://data.iana.org/rdap/dns.json", timeout=3).json())
+        labels = host.split(".")
+        base_url = None
+        for suffixes, servers in bootstrap.get("services", []):
+            if any(host == suffix or host.endswith("." + suffix) for suffix in suffixes):
+                candidates = [url for url in servers if url.startswith("https://")]
+                if candidates:
+                    base_url = candidates[0]
+                    break
+        if not base_url:
+            return None
+
+        for offset in range(min(len(labels) - 1, 4)):
+            domain = ".".join(labels[offset:])
+            url = base_url.rstrip("/") + "/domain/" + domain
+            response = requests.get(url, headers={"Accept": "application/rdap+json"}, timeout=4)
+            if response.status_code in (400, 404):
+                continue
+            response.raise_for_status()
+            data = response.json()
+            events = {event.get("eventAction"): event.get("eventDate")
+                      for event in data.get("events", []) if event.get("eventDate")}
+
+            def date_of(name):
+                value = events.get(name)
+                if not value:
+                    return None
+                try:
+                    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+                except ValueError:
+                    return None
+
+            registered, expires = date_of("registration"), date_of("expiration")
+            age_days = (datetime.now(timezone.utc) - registered).days if registered else None
+            points = 0
+            if age_days is not None and age_days >= 0:
+                points = 25 if age_days < 7 else 15 if age_days < 30 else 7 if age_days < 90 else 0
+            return {"domain": data.get("ldhName", domain).lower(),
+                    "registered": registered.date().isoformat() if registered else None,
+                    "expires": expires.date().isoformat() if expires else None,
+                    "age_days": age_days if age_days is not None and age_days >= 0 else None,
+                    "points": points, "url": url}
+        return None
+
+    try:
+        return cached(("rdap", host), 21600, fetch)
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return None
 
 
 def news():
@@ -184,7 +242,7 @@ def normalized_iocs(text):
     return text
 
 
-def evaluate(query, vt, cyber_news, erez_items, national_items):
+def evaluate(query, vt, cyber_news, erez_items, national_items, rdap=None):
     kind, _, host = parse_indicator(query)
     indicator = query.lower() if kind == "file" else host
     if not indicator:
@@ -227,10 +285,12 @@ def evaluate(query, vt, cyber_news, erez_items, national_items):
         if len(labels & {"rashut", "misim", "tax", "gov", "government", "bituach", "leumi", "police", "mishrad"}) >= 2:
             score = max(score, 65)
             reason = "סימני התחזות לגוף ממשלתי: שם הדומיין כולל מונחים רשמיים אך אינו דומיין ממשלתי."
-    score = min(100, score + (25 if news_matches else 0) + (65 if erez_matches else 0) + (75 if national_matches else 0))
+    score = min(100, score + (rdap["points"] if rdap else 0) +
+                (25 if news_matches else 0) + (65 if erez_matches else 0) +
+                (75 if national_matches else 0))
     tone = "danger" if score >= 70 else "warning" if score > 0 else "safe"
     label = "High risk" if score >= 70 else "Needs review" if score > 0 else "Low signal"
-    return vt, context, {"score": score, "tone": tone, "label": label, "reason": reason}
+    return vt, context, {"score": score, "tone": tone, "label": label, "reason": reason, "rdap": rdap}
 
 
 @app.get("/")
@@ -243,8 +303,9 @@ def lookup():
     query = (request.form.get("query") or "").strip()[:2048]
     if not query:
         return render_template("index.html", query="", result="נא להזין כתובת לבדיקה", vt=None, overall_risk=None, recent_history=[])
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         vt_job = pool.submit(vt_lookup, query)
+        rdap_job = pool.submit(rdap_lookup, query)
         news_job = pool.submit(news)
         erez_job = pool.submit(erez_feed)
         erez_telegram_job = pool.submit(telegram_channel, "CyberSecurityIL")
@@ -254,8 +315,9 @@ def lookup():
         erez_items = {item["link"].rsplit("/", 1)[-1]: item for item in erez_telegram_job.result()}
         erez_items.update({item["link"].rsplit("/", 1)[-1]: item for item in erez_job.result()})
         national_items = national_job.result() + national_publications_job.result()
-        vt, context, risk = evaluate(query, vt, news_job.result(), list(erez_items.values()), national_items)
-    if error and not risk["reason"] and not (context["news"] or context["erez"] or context["national"]):
+        vt, context, risk = evaluate(query, vt, news_job.result(), list(erez_items.values()),
+                                     national_items, rdap_job.result())
+    if error and risk["score"] == 0:
         risk.update(label="Inconclusive", tone="warning", reason="אין מספיק מידע לקבוע שהכתובת בסיכון נמוך.")
     vt["error"] = error
     return render_template("index.html", query=query, result=None, vt=vt, context=context,
